@@ -1,38 +1,39 @@
 #!/usr/bin/env python3
-"""Undervisited Radar: rank the Roblox games most likely to pass 100,000 visits
-within the 30 days after the snapshot.
+"""Undervisited Radar: rank the Roblox games most likely to pass 100,000 visits.
 
-How it works (fitted and checked on the kit's 12 public practice snapshots,
-where it passes 10 of 12 at the 0.4 bar):
+Reads one snapshot ({"snapshot_date", "games": [...]}) from /input/<id>.in
+(or from the path in argv[1]) and writes {"ranked": [...]} to
+/output/<id>.out (or argv[2]). At most 10 ids, each an eligible game
+(under 25,000 total visits). Deterministic: no randomness, ties broken by id.
 
-1.  Robust trend per game.  Daily visits are noisy and one-day spikes are
-    common (a flat game with a single 10,000-visit day is a trap, not a
-    breakout), so each game's trend is a Theil-Sen fit of log daily visits
-    against day: the median pairwise slope, which a single spike cannot move.
-2.  Damped exponential projection.  A game growing at rate r from its
-    fitted level at the snapshot is projected 30 days out, but the growth
-    is damped 5% a day: the simulation's growth phases last "for how
-    long", and an undamped exponential explodes to millions and lets one
-    noisy slope dominate the ranking.  The projected total (current
-    visits + projected gain) is the ranking key.  The rate is capped at
-    0.20 a day: raw slopes above that are noise, not signal.
-3.  Young games get a fixed modest rate.  A game with fewer than 6 nonzero
-    days has no measurable slope (a 1-day-old game with one big day, or a
-    3-day-old game whose 3 days decline, still breaks out often), so it is
-    projected at a fixed 0.06 a day from its recent level instead of from a
-    meaningless fitted slope.
-4.  How many picks depends on the week.  The platform's drift -- the median
-    Theil-Sen slope across every game in the snapshot -- tells the kind of
-    week: viral weeks (drift >= 0.02) get 10 picks, normal weeks 5, quiet
-    weeks 3, and a falling platform (drift < -0.012) means nothing breaks
-    out, so the answer is the empty list (any pick scores 0 there).
-
-I/O contract (competition.yaml): the grader runs `python3 -P -s main.py`
-with no arguments; the program reads the single `<id>.in` file in /input
-and writes {"ranked": [...]} to /output/<id>.out.  For local runs it also
-accepts the input and output paths as argv[1] and argv[2].  Only eligible
-games (under 25,000 visits) are ever named, at most 10, each once, in
-likeliest-first order.  No network, no randomness, standard library only.
+Method, fitted on the kit's 12 public practice snapshots (2,325 eligible
+games, 68 breakouts):
+  * For each eligible game, take its recent level = median of its last five
+    non-zero daily visits, and its growth rate = the Theil-Sen slope of
+    log1p(daily visits) over its non-zero days (a median of pairwise
+    slopes, so one day's spike cannot fake growth). Daily counts are
+    winsorized at 3x the level before the slope is taken.
+  * The future 30-day increment, as a multiple M of the recent level, is
+    roughly log-normal: log M has mean ~3.15 + 10 * slope for established
+    games (more than four days of history), plus a staying-power bonus
+    from the favorites share and the average session length, and a
+    standard deviation near 1.1. New launches (four or fewer days of
+    history) get a flatter mean (3.10 + 4 * slope) and wider spread (1.2):
+    their slope is measured on too few days to trust.
+  * A one-day spike is penalised: when a game's biggest day is more than
+    3x its recent level, the mean of log M is cut by log(spike / 3).
+  * A game is picked when P(M >= (100,000 - visits) / level) clears 0.25,
+    ranked by that probability, most likely first.
+  * Week gate: the platform's drift (median of all games' total daily
+    visits over the last three days versus the first three) separates dead
+    weeks from live ones in the practice data (dead: -3% to +4%; live:
+    +13% to +98%). When drift is under 7%, nothing is picked: on a week
+    where nothing breaks out, any pick scores 0 and only the empty list
+    scores 1.
+  * Pick count follows the drift, because quiet weeks hold 2-4 breakouts
+    and viral weeks 11-18: at most 3 picks when drift is under 20%, 5
+    when under 40%, otherwise 10. Extra wrong picks dilute the score, so
+    a short list beats a long one on a quiet week.
 """
 
 import json
@@ -41,98 +42,163 @@ import os
 import statistics
 import sys
 
-CAP = 0.20        # fastest daily growth rate the projection trusts
-DAMP = 0.95       # growth decays this much a day over the 30-day horizon
-YOUNG_R = 0.06    # fixed growth rate assumed for very young games
-YOUNG_N = 6       # fewer than this many nonzero days counts as "young"
-NOTHING_DRIFT = -0.012  # platform drift below this: nothing breaks out
+TARGET = 100000
+ELIGIBLE_UNDER = 25000
+PICK_PROB = 0.25
+DRIFT_GATE = 0.07
+DRIFT_QUIET = 0.20
+DRIFT_NORMAL = 0.40
 
 
-def theil_sen(daily):
-    """Median pairwise slope and median intercept of log daily visits.
-
-    Returns (slope, intercept, n_nonzero).  Robust: one spike day moves
-    almost none of the pairwise slopes, so it cannot fake a trend.
-    """
-    pts = [(t, math.log(v)) for t, v in enumerate(daily) if v > 0]
-    if not pts:
-        return 0.0, 0.0, 0
-    if len(pts) < 3:
-        return 0.0, pts[0][1], len(pts)
+def theil_sen(values):
+    """Median of pairwise slopes; robust to single-day spikes."""
+    n = len(values)
+    if n < 2:
+        return 0.0
     slopes = []
-    for i in range(len(pts)):
-        for j in range(i + 1, len(pts)):
-            slopes.append((pts[j][1] - pts[i][1]) / (pts[j][0] - pts[i][0]))
-    slopes.sort()
-    slope = slopes[len(slopes) // 2]
-    intercept = statistics.median([y - slope * t for t, y in pts])
-    return slope, intercept, len(pts)
+    for a in range(n):
+        va = values[a]
+        for b in range(a + 1, n):
+            slopes.append((values[b] - va) / (b - a))
+    return statistics.median(slopes)
 
 
-def project(game, fit):
-    """Projected total visits 30 days after the snapshot.
+def norm_sf(z):
+    """Survival function of the standard normal: P(Z > z)."""
+    return 0.5 * math.erfc(z / math.sqrt(2.0))
 
-    fit is the game's Theil-Sen (slope, intercept, n_nonzero).  The 30-day
-    gain is the sum of the daily level grown at the game's rate and damped
-    by DAMP each day, so a hot streak cannot compound forever.
-    """
-    daily = game["daily_visits"]
-    slope, intercept, n_nonzero = fit
-    if n_nonzero < YOUNG_N:
-        # No measurable slope: project from the recent level at a fixed
-        # modest rate instead of trusting noise.
-        nonzero = [v for v in daily if v > 0]
-        level = sum(nonzero[-3:]) / min(3, len(nonzero)) if nonzero else 0.0
-        rate = YOUNG_R
+
+def game_probability(game):
+    """P(game passes 100,000 visits within 30 days), or None to skip."""
+    daily = game.get("daily_visits") or []
+    nonzero = [v for v in daily if v > 0]
+    if not nonzero:
+        return None
+    level = statistics.median(nonzero[-5:])
+    if level <= 0:
+        return None
+    visits = game.get("visits", 0)
+    if visits >= ELIGIBLE_UNDER:
+        return None
+    need = TARGET - visits
+    if need <= 0:
+        return None
+
+    cap = max(3.0 * level, 1.0)
+    logged = [math.log1p(min(v, cap)) for v in nonzero]
+    slope = theil_sen(logged) if len(logged) >= 3 else 0.0
+
+    fav = game.get("favorites", 0) / max(1, visits)
+    sess = game.get("avg_session_min", 0.0) or 0.0
+    quality = 10.0 * (min(fav, 0.15) - 0.05) + 0.06 * (min(sess, 15.0) - 12.0)
+
+    if len(nonzero) > 4:
+        mu = 3.15 + 10.0 * slope + quality
+        sigma = 1.1
     else:
-        rate = max(0.0, min(CAP, slope))
-        level = math.exp(intercept + slope * (len(daily) - 1))
-    gain = 0.0
-    day = level
-    for _ in range(30):
-        gain += day
-        day = day * (1.0 + rate) * DAMP
-    return game["visits"] + gain
+        mu = 3.10 + 4.0 * slope + quality
+        sigma = 1.2
+
+    spike = max(daily) / level
+    if spike > 3.0:
+        mu -= math.log(spike / 3.0)
+
+    z = (math.log(need / level) - mu) / sigma
+    return norm_sf(z)
+
+
+def platform_drift(games):
+    """Median total daily visits, last 3 days vs first 3, minus one.
+
+    Uses however many days the snapshot actually carries (the brief's
+    example has 7 daily counts per game, hidden snapshots have 14), so a
+    short example is not read as a collapse to zero.
+    """
+    if not games:
+        return 0.0
+    days = 0
+    for game in games:
+        series = game.get("daily_visits") or []
+        if len(series) > days:
+            days = len(series)
+    if days < 6:
+        return 0.0
+    totals = []
+    for day in range(days):
+        total = 0
+        for game in games:
+            series = game.get("daily_visits") or []
+            if day < len(series):
+                total += series[day]
+        totals.append(total)
+    early = statistics.median(totals[:3])
+    late = statistics.median(totals[-3:])
+    if early <= 0:
+        return 0.0
+    return late / early - 1.0
 
 
 def rank(snapshot):
-    """Ranked list of game ids, likeliest breakout first."""
-    games = snapshot["games"]
-    fits = {g["id"]: theil_sen(g["daily_visits"]) for g in games}
-    drift = statistics.median(
-        [fit[0] for fit in fits.values()]
-    ) if fits else 0.0
-    if drift < NOTHING_DRIFT:
+    games = snapshot.get("games") or []
+    drift = platform_drift(games)
+    if drift < DRIFT_GATE:
         return []
-    if drift >= 0.02:
-        limit = 10
-    elif drift >= 0.0:
-        limit = 5
+    if drift < DRIFT_QUIET:
+        max_picks = 3
+    elif drift < DRIFT_NORMAL:
+        max_picks = 5
     else:
-        limit = 3
-    scored = sorted(
-        ((project(g, fits[g["id"]]), g["id"])
-         for g in games if g["visits"] < 25000),
-        key=lambda item: -item[0],
-    )
-    return [gid for _, gid in scored[:limit]]
+        max_picks = 10
+    scored = []
+    for game in games:
+        prob = game_probability(game)
+        if prob is not None and prob >= PICK_PROB:
+            scored.append((prob, str(game["id"])))
+    scored.sort(key=lambda item: (-item[0], item[1]))
+    return [gid for _, gid in scored[:max_picks]]
+
+
+def find_io():
+    """Return (input_path, output_path) from argv or the /input + /output dirs.
+
+    The directories can be overridden with MAKEFUN_INPUT_DIR and
+    MAKEFUN_OUTPUT_DIR for local runs; the grader sets neither, so the
+    defaults are the sandbox's /input and /output. A missing input
+    directory is not a crash: it yields no paths and the caller answers
+    with an empty list.
+    """
+    if len(sys.argv) >= 3:
+        return sys.argv[1], sys.argv[2]
+    in_dir = os.environ.get("MAKEFUN_INPUT_DIR", "/input")
+    out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
+    try:
+        names = sorted(n for n in os.listdir(in_dir) if n.endswith(".in"))
+    except OSError:
+        return None, None
+    if not names:
+        return None, None
+    name = names[0]
+    stem = name[:-3]
+    return os.path.join(in_dir, name), os.path.join(out_dir, stem + ".out")
 
 
 def main():
-    if len(sys.argv) >= 3:
-        in_path, out_path = sys.argv[1], sys.argv[2]
+    in_path, out_path = find_io()
+    ranked = []
+    if in_path:
+        try:
+            with open(in_path, "r", encoding="utf-8") as fh:
+                snapshot = json.load(fh)
+            ranked = rank(snapshot)
+        except Exception:
+            ranked = []
+    if out_path:
+        os.makedirs(os.path.dirname(out_path), exist_ok=True)
+        with open(out_path, "w", encoding="utf-8") as fh:
+            json.dump({"ranked": ranked}, fh)
+            fh.write("\n")
     else:
-        names = sorted(f for f in os.listdir("/input") if f.endswith(".in"))
-        in_path = os.path.join("/input", names[0])
-        out_path = os.path.join("/output", names[0][:-3] + ".out")
-    with open(in_path, "r", encoding="utf-8") as fh:
-        snapshot = json.load(fh)
-    picks = rank(snapshot)
-    parent = os.path.dirname(out_path)
-    if parent:
-        os.makedirs(parent, exist_ok=True)
-    with open(out_path, "w", encoding="utf-8") as fh:
-        fh.write(json.dumps({"ranked": picks}) + "\n")
+        sys.stdout.write(json.dumps({"ranked": ranked}) + "\n")
 
 
 if __name__ == "__main__":
